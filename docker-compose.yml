@@ -1,0 +1,58 @@
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: haystack_frontend
+    ports:
+      - "8080:8080"
+    environment:
+      DIRECTORY_URL: http://directory:8200
+      CACHE_URL: http://cache:8300
+      PRIMARY_STORE_URL: http://store1:8101
+      STORE_URLS: http://store1:8101,http://store2:8101
+    depends_on:
+      - store1
+      - store2
+    networks:
+      - haystack_net
+
+  store1:
+    build:
+      context: .
+      dockerfile: store/Dockerfile
+    container_name: store1
+    environment:
+      STORE_NAME: store1
+      VOLUME_PATH: /data/volume.hay
+      PEER_STORE_URLS: http://store2:8101
+    ports:
+      - "8101:8101"
+    volumes:
+      - store1_data:/data
+    networks:
+      - haystack_net
+
+  store2:
+    build:
+      context: .
+      dockerfile: store/Dockerfile
+    container_name: store2
+    environment:
+      STORE_NAME: store2
+      VOLUME_PATH: /data/volume.hay
+      PEER_STORE_URLS: http://store1:8101
+    ports:
+      - "8102:8101"
+    volumes:
+      - store2_data:/data
+    networks:
+      - haystack_net
+
+networks:
+  haystack_net:
+    name: haystack_net
+
+volumes:
+  store1_data:
+  store2_data:
