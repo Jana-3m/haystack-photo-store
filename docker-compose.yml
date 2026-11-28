@@ -4,16 +4,148 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     container_name: haystack_frontend
-    ports:
-      - "8080:8080"
+    mem_limit: 512m
     environment:
-      DIRECTORY_URL: http://directory:8200
+      DIRECTORY_URL: http://directory_cache:8201
+      DIRECTORY_FALLBACK_URL: http://directory_lb:8200
       CACHE_URL: http://cache:8300
       PRIMARY_STORE_URL: http://store1:8101
       STORE_URLS: http://store1:8101,http://store2:8101
     depends_on:
-      - store1
-      - store2
+      directory_cache:
+        condition: service_healthy
+      directory_lb:
+        condition: service_healthy
+      store1:
+        condition: service_healthy
+      store2:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  directory1:
+    build:
+      context: .
+      dockerfile: directory/Dockerfile
+    container_name: directory1
+    mem_limit: 256m
+    environment:
+      DB_PATH: /data/directory.db
+      PEER_URL: http://directory2:8200
+    volumes:
+      - directory1_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8200/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  directory2:
+    build:
+      context: .
+      dockerfile: directory/Dockerfile
+    container_name: directory2
+    mem_limit: 256m
+    environment:
+      DB_PATH: /data/directory.db
+      PEER_URL: http://directory1:8200
+    volumes:
+      - directory2_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8200/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  directory_lb:
+    image: nginx:alpine
+    container_name: directory_lb
+    mem_limit: 64m
+    ports:
+      - "8200:8200"
+    volumes:
+      - ./directory/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      directory1:
+        condition: service_healthy
+      directory2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8200/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  directory_cache:
+    build:
+      context: .
+      dockerfile: directory_cache/Dockerfile
+    container_name: directory_cache
+    mem_limit: 128m
+    environment:
+      UPSTREAM_URL: http://directory_lb:8200
+    depends_on:
+      directory_lb:
+        condition: service_healthy
+    ports:
+      - "8201:8201"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8201/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  cache_redis:
+    image: redis:7-alpine
+    container_name: cache_redis
+    mem_limit: 320m
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    volumes:
+      - cache_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - haystack_net
+
+  cache:
+    build:
+      context: .
+      dockerfile: cache/Dockerfile
+    container_name: cache
+    mem_limit: 256m
+    environment:
+      REDIS_URL: redis://cache_redis:6379
+      STORE_URLS: http://store1:8101,http://store2:8101
+    depends_on:
+      cache_redis:
+        condition: service_healthy
+    ports:
+      - "8300:8300"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8300/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     networks:
       - haystack_net
 
@@ -22,6 +154,7 @@ services:
       context: .
       dockerfile: store/Dockerfile
     container_name: store1
+    mem_limit: 384m
     environment:
       STORE_NAME: store1
       VOLUME_PATH: /data/volume.hay
@@ -30,6 +163,11 @@ services:
       - "8101:8101"
     volumes:
       - store1_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8101/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     networks:
       - haystack_net
 
@@ -38,6 +176,7 @@ services:
       context: .
       dockerfile: store/Dockerfile
     container_name: store2
+    mem_limit: 384m
     environment:
       STORE_NAME: store2
       VOLUME_PATH: /data/volume.hay
@@ -46,6 +185,11 @@ services:
       - "8102:8101"
     volumes:
       - store2_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8101/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     networks:
       - haystack_net
 
@@ -54,5 +198,8 @@ networks:
     name: haystack_net
 
 volumes:
+  directory1_data:
+  directory2_data:
+  cache_redis_data:
   store1_data:
   store2_data:
