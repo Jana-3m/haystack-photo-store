@@ -18,16 +18,21 @@ STORE_NAME = os.getenv("STORE_NAME", "store1")
 VOLUME_PATH = Path(os.getenv("VOLUME_PATH", "/data/volume.hay"))
 PEER_STORE_URLS = [x.strip().rstrip("/") for x in os.getenv("PEER_STORE_URLS", "").split(",") if x.strip()]
 REPLICATE_TIMEOUT = float(os.getenv("REPLICATE_TIMEOUT", "4"))
+SYNC_EVERY = float(os.getenv("SYNC_EVERY", "5"))
 MAGIC = b"HYSTACK1"             # 8 bytes
 HEADER_LEN = struct.Struct(">I")  # 4-byte unsigned big-endian
 PAYLOAD_LEN = struct.Struct(">Q") # 8-byte unsigned big-endian
 
 # Index: object key -> (payload offset, payload length, content type)
 index: dict[str, tuple[int, int, str]] = {}
+# Tombstones: keys that were deleted. Kept across compaction so that peer sync
+# can never resurrect a deleted photo.
 deleted: set[str] = set()
 append_lock = asyncio.Lock()
 disk_reads = 0
 disk_writes = 0
+sync_puts = 0        # objects this store pulled from its peer
+sync_deletes = 0     # tombstones this store applied from its peer
 
 
 def object_key(photo_id: str, size: str) -> str:
@@ -37,6 +42,26 @@ def object_key(photo_id: str, size: str) -> str:
 def ensure_volume():
     VOLUME_PATH.parent.mkdir(parents=True, exist_ok=True)
     VOLUME_PATH.touch(exist_ok=True)
+
+
+def write_record(f, key: str, op: str, payload: bytes = b"",
+                 content_type: str = "application/octet-stream") -> int:
+    """Write one record to an open file. Returns the payload offset."""
+    header = {
+        "key": key,
+        "op": op,
+        "time": time.time(),
+        "content_type": content_type,
+        "crc32": zlib.crc32(payload) & 0xffffffff,
+    }
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    f.write(MAGIC)
+    f.write(HEADER_LEN.pack(len(encoded)))
+    f.write(PAYLOAD_LEN.pack(len(payload)))
+    f.write(encoded)
+    payload_offset = f.tell()
+    f.write(payload)
+    return payload_offset
 
 
 def rebuild_index():
@@ -114,21 +139,8 @@ def rebuild_index():
 
 def append_record(key: str, op: str, payload: bytes = b"", content_type: str = "application/octet-stream"):
     global disk_writes
-    header = {
-        "key": key,
-        "op": op,
-        "time": time.time(),
-        "content_type": content_type,
-        "crc32": zlib.crc32(payload) & 0xffffffff,
-    }
-    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
     with VOLUME_PATH.open("ab") as f:
-        f.write(MAGIC)
-        f.write(HEADER_LEN.pack(len(encoded)))
-        f.write(PAYLOAD_LEN.pack(len(payload)))
-        f.write(encoded)
-        payload_offset = f.tell()
-        f.write(payload)
+        payload_offset = write_record(f, key, op, payload, content_type)
         f.flush()
         os.fsync(f.fileno())
     disk_writes += 1
@@ -194,50 +206,85 @@ async def replicate_delete(photo_id: str):
 
 
 def compact_volume():
-    """Rewrite only live objects to a fresh volume, reclaiming tombstoned space."""
-    global index, deleted, disk_writes
-    ensure_volume()
-    live_items = []
-    for key, (offset, length, content_type) in list(index.items()):
-        with VOLUME_PATH.open("rb") as source:
-            source.seek(offset)
-            payload = source.read(length)
-        if len(payload) == length:
-            live_items.append((key, payload, content_type))
+    """Rewrite live objects (streamed one at a time) plus all tombstones to a fresh volume.
 
+    Tombstones are kept on purpose: if they were dropped, the peer would still
+    report the key as live on the next sync and this store would copy the
+    deleted photo back."""
+    global index, disk_writes
+    ensure_volume()
     temp_path = VOLUME_PATH.with_suffix(VOLUME_PATH.suffix + ".compact")
     new_index = {}
-    with temp_path.open("wb") as target:
-        for key, payload, content_type in live_items:
-            header = {
-                "key": key, "op": "PUT", "time": time.time(),
-                "content_type": content_type,
-                "crc32": zlib.crc32(payload) & 0xffffffff,
-            }
-            encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
-            target.write(MAGIC)
-            target.write(HEADER_LEN.pack(len(encoded)))
-            target.write(PAYLOAD_LEN.pack(len(payload)))
-            target.write(encoded)
-            payload_offset = target.tell()
-            target.write(payload)
-            new_index[key] = (payload_offset, len(payload), content_type)
-        target.flush()
-        os.fsync(target.fileno())
+    with VOLUME_PATH.open("rb") as src, temp_path.open("wb") as dst:
+        for key, (offset, length, content_type) in list(index.items()):
+            src.seek(offset)
+            payload = src.read(length)
+            if len(payload) != length:
+                log.warning("Skipping truncated object %s during compaction", key)
+                continue
+            new_offset = write_record(dst, key, "PUT", payload, content_type)
+            new_index[key] = (new_offset, length, content_type)
+        for key in deleted:
+            write_record(dst, key, "DELETE")
+        dst.flush()
+        os.fsync(dst.fileno())
     os.replace(temp_path, VOLUME_PATH)
     index = new_index
-    deleted = set()
-    disk_writes += len(live_items)
-    return len(live_items)
+    disk_writes += len(new_index)
+    return len(new_index)
 
 
-app = FastAPI(title=f"Haystack Photo Store ({STORE_NAME})", version="1.0.0")
+# ---------------------------------------------------------------------------
+# Peer sync (anti-entropy): after an outage, a store catches up on what it missed.
+# Objects are immutable (UUID ids), so no timestamps are needed:
+#   - a tombstone on either store beats a live copy
+#   - a key that is live on the peer and unknown here is copied over
+# ---------------------------------------------------------------------------
+async def sync_once():
+    global sync_puts, sync_deletes
+    async with httpx.AsyncClient(timeout=5) as client:
+        for peer in PEER_STORE_URLS:
+            try:
+                snap = (await client.get(f"{peer}/sync")).json()
+
+                for key in snap["deleted"]:
+                    async with append_lock:
+                        if key in index:
+                            append_record(key, "DELETE")
+                            sync_deletes += 1
+
+                for key in snap["live"]:
+                    if key in index or key in deleted:
+                        continue
+                    photo_id, size = key.rsplit(":", 1)
+                    r = await client.get(f"{peer}/objects/{photo_id}/{size}")
+                    if r.status_code != 200:
+                        continue
+                    async with append_lock:
+                        # re-check: an upload or delete may have landed while we fetched
+                        if key not in index and key not in deleted:
+                            append_record(key, "PUT", r.content,
+                                          r.headers.get("content-type", "image/webp"))
+                            sync_puts += 1
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass    # peer down or not ready; try again next round
+
+
+async def sync_loop():
+    while True:
+        await sync_once()
+        await asyncio.sleep(SYNC_EVERY)
+
+
+app = FastAPI(title=f"Haystack Photo Store ({STORE_NAME})", version="1.1.0")
 
 
 @app.on_event("startup")
-def startup():
+async def startup():
     rebuild_index()
-    log.info("Store %s rebuilt index: %d objects", STORE_NAME, len(index))
+    log.info("Store %s rebuilt index: %d objects, %d tombstones", STORE_NAME, len(index), len(deleted))
+    if PEER_STORE_URLS:
+        asyncio.create_task(sync_loop())
 
 
 @app.put("/objects/{photo_id}/{size}", status_code=201)
@@ -249,15 +296,20 @@ async def put_object(photo_id: str, size: str, request: Request):
         raise HTTPException(status_code=400, detail="Empty object")
     content_type = request.headers.get("content-type", "application/octet-stream")
     key = object_key(photo_id, size)
+    is_replica = request.headers.get("x-haystack-replication") == "1"
 
     async with append_lock:
-        append_record(key, "PUT", data, content_type)
+        # A replicated PUT for a key we already hold (e.g. pulled by sync) is a no-op.
+        if not (is_replica and key in index):
+            append_record(key, "PUT", data, content_type)
 
     # Replicate synchronously for primary requests. Replication requests do not fan out.
-    if request.headers.get("x-haystack-replication") != "1":
-        await replicate_put(photo_id, size, data, content_type)
+    if not is_replica:
+        try:
+            await replicate_put(photo_id, size, data, content_type)
+        except HTTPException as exc:
+            log.warning("Peer unreachable for %s (%s); sync will copy it later", key, exc.detail)
     return {"stored": True, "store": STORE_NAME, "replicas": len(PEER_STORE_URLS) + 1}
-
 
 @app.get("/objects/{photo_id}/{size}")
 async def get_object(photo_id: str, size: str):
@@ -285,11 +337,17 @@ async def delete_object(photo_id: str, request: Request):
     return Response(status_code=204)
 
 
+@app.get("/sync")
+async def sync_state():
+    """Snapshot used by the peer's anti-entropy loop."""
+    return {"live": list(index.keys()), "deleted": list(deleted)}
+
+
 @app.post("/admin/compact")
 async def compact():
     async with append_lock:
         count = compact_volume()
-    return {"compacted": True, "live_objects": count}
+    return {"compacted": True, "live_objects": count, "tombstones_kept": len(deleted)}
 
 
 @app.get("/healthz")
@@ -309,5 +367,14 @@ async def metrics():
         "# HELP haystack_store_live_objects Number of live size-specific objects\n"
         "# TYPE haystack_store_live_objects gauge\n"
         f"haystack_store_live_objects {len(index)}\n"
+        "# HELP haystack_store_tombstones Number of tombstoned keys\n"
+        "# TYPE haystack_store_tombstones gauge\n"
+        f"haystack_store_tombstones {len(deleted)}\n"
+        "# HELP haystack_store_sync_puts_total Objects pulled from the peer by sync\n"
+        "# TYPE haystack_store_sync_puts_total counter\n"
+        f"haystack_store_sync_puts_total {sync_puts}\n"
+        "# HELP haystack_store_sync_deletes_total Tombstones applied from the peer by sync\n"
+        "# TYPE haystack_store_sync_deletes_total counter\n"
+        f"haystack_store_sync_deletes_total {sync_deletes}\n"
     )
     return Response(content=body, media_type="text/plain; version=0.0.4")

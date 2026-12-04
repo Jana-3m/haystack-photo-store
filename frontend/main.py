@@ -28,6 +28,9 @@ THUMB_MAX = int(os.getenv("THUMB_MAX", "320"))
 HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("HTTP_TIMEOUT", "5")), connect=1.0)
 # Cache is optional: fail fast (incl. DNS/connect) so a dead cache looks like a miss.
 CACHE_TIMEOUT = httpx.Timeout(1.0, connect=0.3)
+# A store that failed a write is tried last for this long, so a dead store costs
+# one failed attempt per window instead of one per upload.
+STORE_DOWN_SECONDS = float(os.getenv("STORE_DOWN_SECONDS", "5"))
 
 # --- Name resolution outside the request path ---------------------------------
 # A dead dependency's hostname can make DNS lookups hang, and lookups share one
@@ -75,7 +78,7 @@ async def _dns_refresher() -> None:
         await asyncio.sleep(DNS_REFRESH_SECONDS)
 
 
-app = FastAPI(title="Haystack Front End", version="1.0.0")
+app = FastAPI(title="Haystack Front End", version="1.1.0")
 
 
 @app.on_event("startup")
@@ -90,6 +93,8 @@ cache_misses = 0
 read_count = 0
 read_latencies_ms: list[float] = []
 disk_reads = 0
+store_down_until: dict[str, float] = {}   # store base URL -> monotonic time until tried last
+write_failovers = 0                       # uploads accepted by a store other than the first choice
 
 
 def encode_webp(png_bytes: bytes) -> tuple[bytes, bytes]:
@@ -157,20 +162,47 @@ async def directory_delete(photo_id: str) -> None:
         raise HTTPException(status_code=503, detail="Directory deletion failed")
 
 
-async def store_put(photo_id: str, size: str, data: bytes) -> None:
-    if not PRIMARY_STORE_URL:
+def write_order(prefer: str | None = None) -> list[str]:
+    """Stores to try for a write: preferred first, then healthy ones in
+    configured order, then recently failed ones as a last resort."""
+    now = time.monotonic()
+    healthy = [u for u in STORE_URLS if store_down_until.get(u, 0.0) <= now]
+    recent_failures = [u for u in STORE_URLS if u not in healthy]
+    order = healthy + recent_failures
+    if prefer in order:
+        order.remove(prefer)
+        order.insert(0, prefer)
+    return order
+
+
+async def store_put(photo_id: str, size: str, data: bytes, prefer: str | None = None) -> str:
+    """Write to the first store that accepts the object and return that store's URL.
+    The accepting store replicates to its peer; if the peer is down, store sync
+    copies the object later."""
+    global write_failovers
+    if not STORE_URLS:
         raise HTTPException(status_code=503, detail="No photo store configured")
+    last = "no store tried"
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        try:
-            r = await client.put(
-                f"{rurl(PRIMARY_STORE_URL)}/objects/{photo_id}/{size}",
-                content=data,
-                headers={"Content-Type": "image/webp"},
-            )
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=503, detail=f"Photo store unavailable: {exc}")
-    if r.status_code not in (200, 201, 204):
-        raise HTTPException(status_code=503, detail=f"Photo store write failed ({r.status_code})")
+        for base in write_order(prefer):
+            try:
+                r = await client.put(
+                    f"{rurl(base)}/objects/{photo_id}/{size}",
+                    content=data,
+                    headers={"Content-Type": "image/webp"},
+                )
+            except httpx.HTTPError as exc:
+                store_down_until[base] = time.monotonic() + STORE_DOWN_SECONDS
+                last = f"{base}: {type(exc).__name__}"
+                log.warning("Store write failed on %s: %s: %s", base, type(exc).__name__, exc)
+                continue
+            if r.status_code in (200, 201, 204):
+                if base != STORE_URLS[0]:
+                    write_failovers += 1
+                return base
+            last = f"{base}: HTTP {r.status_code}"
+            log.warning("Store write rejected by %s: HTTP %s", base, r.status_code)
+    raise HTTPException(status_code=503, detail=f"No photo store accepted the write ({last})")
 
 
 def cache_available() -> bool:
@@ -268,11 +300,14 @@ async def upload_photo(request: Request):
     full, thumb = encode_webp(body)
     photo_id = uuid.uuid4().hex
 
-    # The primary store replicates each object to its configured peer stores.
-    await store_put(photo_id, "full", full)
-    await store_put(photo_id, "thumb", thumb)
+    # Any available store accepts the write and replicates to its peer. Both sizes
+    # go to the same store (the thumb prefers whichever store took the full image).
+    first = await store_put(photo_id, "full", full)
+    await store_put(photo_id, "thumb", thumb, prefer=first)
 
-    # Directory is registered only after the primary store confirms the writes.
+    # Directory is registered only after a store confirms the writes. It lists every
+    # replica; a read that hits a store still missing the object (peer was down)
+    # falls through to the next replica until store sync catches up.
     await directory_register(photo_id, STORE_URLS)
     return JSONResponse(status_code=201, content={"id": photo_id})
 
@@ -319,9 +354,9 @@ async def delete_photo(photo_id: str):
                 errors.append(f"{base}: {exc}")
 
     if errors:
-        # Directory deletion prevents stale objects from being served via this API.
-        log.error("Delete replication incomplete for %s: %s", photo_id, errors)
-        raise HTTPException(status_code=503, detail="Photo removed from directory, but store cleanup is incomplete")
+        # The directory already dropped the photo, so the delete succeeded for the
+        # client. Store sync propagates the tombstone to any store that missed it.
+        log.error("Delete replication incomplete for %s: %s (store sync will repair)", photo_id, errors)
     return Response(status_code=204)
 
 
@@ -363,5 +398,8 @@ async def metrics():
         "# HELP haystack_reads_total Number of successful reads\n"
         "# TYPE haystack_reads_total counter\n"
         f"haystack_reads_total {read_count}\n"
+        "# HELP haystack_write_failovers_total Uploads accepted by a store other than the first choice\n"
+        "# TYPE haystack_write_failovers_total counter\n"
+        f"haystack_write_failovers_total {write_failovers}\n"
     )
     return Response(content=body, media_type="text/plain; version=0.0.4")

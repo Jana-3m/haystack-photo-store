@@ -1,0 +1,75 @@
+{
+  "summary": {
+    "PASS": 11,
+    "FAIL": 0,
+    "SKIP": 0
+  },
+  "results": [
+    {
+      "name": "health",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 0.1
+    },
+    {
+      "name": "upload + read full/thumb",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 1.1
+    },
+    {
+      "name": "unknown id -> 404",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 0.1
+    },
+    {
+      "name": "bulk upload + consistent reads",
+      "status": "PASS",
+      "detail": "50 photos uploaded and read back twice",
+      "seconds": 14.6
+    },
+    {
+      "name": "cache hits counted in /metrics",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 0.3
+    },
+    {
+      "name": "200 concurrent reads",
+      "status": "PASS",
+      "detail": "p50 783 ms, p99 1295 ms",
+      "seconds": 9.8
+    },
+    {
+      "name": "delete (incl. warm cache)",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 0.8
+    },
+    {
+      "name": "restart all stores",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 6.4
+    },
+    {
+      "name": "kill one store",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 6.4
+    },
+    {
+      "name": "kill cache",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 6.2
+    },
+    {
+      "name": "partition one store",
+      "status": "PASS",
+      "detail": "",
+      "seconds": 5.4
+    }
+  ]
+}
